@@ -2797,3 +2797,11 @@ TLV length fixed, slot 0, 19 USIM/ISIM EF probes on session 0 after
 activation, and slot-0 logical-channel/APDU fallbacks. CI watcher
 automatically launched attempt 2 run `51978728797` on head `cdb28c3`
 (`tmp/ci1012-retry.log`).
+1013 CI success on attempt 5: run `51984346667` (head `bf45d73`),
+kernel `xnu/out-1013/kernel.development.sweet` sha256
+`f6a2ce47dc0711e3ded5c3cf6ffdca1ba3392da1faee160dffeb2d08ec026240`
+(strings include `ACT-PROV-USIM-slot0`, `APDU-RD-IMSI-slot0`).
+Built verified temp image `shim/out/ginkgo-v0gz-modem4-audio40.img` sha256
+`270754839fe1bf340b6e9edec5cecc232b7c56a82298166d3c7d00ecf407beff`
+with `tmp/build_1013audio.py`. Next: ask confirmation for temporary boot
+with SIM, pull `logarea50`, decode with `tmp/decode_sim_files.py`.
