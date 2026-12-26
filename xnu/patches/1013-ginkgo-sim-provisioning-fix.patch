@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vizPilot <vizpilot@local>
+Date: Sat, 26 Dec 2026 00:00:00 -0300
+Subject: [PATCH] 1013: ginkgo SIM - fix Change Provisioning Session TLV length
+
+QMI UIM Change Provisioning Session (0x0038) Application Information TLV
+0x10 is a sequence {Slot u8, AID array (u8 size prefix + AID)}, so its
+value length is 2 + aid_len. 1011/1012 declared 1 + aid_len, producing
+QMI_ERR_MALFORMED_MSG (1) and leaving session 0 unbound (error 3 on reads).
+Also use physical slot 0 (Power On slot 0, qmicli default) instead of 2,
+then probe ADF USIM/ISIM files on the activated PRIMARY_GW_PROVISIONING
+session 0 and add slot-0 Open Logical Channel / Send APDU fallbacks.
+---
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -5925,6 +5925,31 @@
+ 		{ 0x003B, 1, 3, 0, 0, {}, 0, 0, "APDU-SEL-USIM-s1" },
+ 		{ 0x003B, 1, 4, 0x6F07, 0, {}, 0, 0, "APDU-SEL-IMSI-s1" },
+ 		{ 0x003B, 1, 5, 0, 0, {}, 0, 9, "APDU-RD-IMSI-s1" },
++		/* 1013: correct 0x0038 TLV 0x10 length (2 + aid_len) on slot 0 */
++		{ 0x0038, 0, 1, 0, 0, {}, 0, 1, "ACT-PROV-USIM-slot0" },
++		{ 0x0020, 0, 1, 0x6F05, 0, {}, 0, 0, "USIM-LI" },
++		{ 0x0020, 0, 1, 0x6F07, 0, {}, 0, 0, "USIM-IMSI" },
++		{ 0x0020, 0, 1, 0x6F38, 0, {}, 0, 0, "USIM-UST" },
++		{ 0x0020, 0, 1, 0x6F60, 0, {}, 0, 0, "USIM-PLMNwAcT" },
++		{ 0x0020, 0, 1, 0x6F61, 0, {}, 0, 0, "USIM-OPLMNwAcT" },
++		{ 0x0020, 0, 1, 0x6F62, 0, {}, 0, 0, "USIM-HPLMNwAcT" },
++		{ 0x0020, 0, 1, 0x6F73, 0, {}, 0, 0, "USIM-PSLOCI" },
++		{ 0x0020, 0, 1, 0x6F7E, 0, {}, 0, 0, "USIM-LOCI" },
++		{ 0x0020, 0, 1, 0x6FAD, 0, {}, 0, 0, "USIM-AD" },
++		{ 0x0020, 0, 1, 0x6FE3, 0, {}, 0, 0, "USIM-EPSLOCI" },
++		{ 0x0024, 0, 1, 0x6FB7, 0, {}, 0, 0, "USIM-ECC-attr" },
++		{ 0x0021, 0, 1, 0x6FB7, 0, {}, 1, 0, "USIM-ECC-r1" },
++		{ 0x0038, 0, 2, 0, 0, {}, 0, 1, "ACT-PROV-ISIM-slot0" },
++		{ 0x0020, 0, 2, 0x6F02, 0, {}, 0, 0, "ISIM-IMPI" },
++		{ 0x0020, 0, 2, 0x6F03, 0, {}, 0, 0, "ISIM-DOMAIN" },
++		{ 0x0020, 0, 2, 0x6F07, 0, {}, 0, 0, "ISIM-IST" },
++		{ 0x0024, 0, 2, 0x6F04, 0, {}, 0, 0, "ISIM-IMPU-attr" },
++		{ 0x0021, 0, 2, 0x6F04, 0, {}, 1, 0, "ISIM-IMPU-r1" },
++		/* Slot-0 logical channel + APDU fallback */
++		{ 0x0042, 0, 1, 0, 0, {}, 0, 0, "OPEN-LC-USIM-slot0" },
++		{ 0x003B, 0, 3, 0, 0, {}, 0, 0, "APDU-SEL-USIM-slot0" },
++		{ 0x003B, 0, 4, 0x6F07, 0, {}, 0, 0, "APDU-SEL-IMSI-slot0" },
++		{ 0x003B, 0, 5, 0, 0, {}, 0, 9, "APDU-RD-IMSI-slot0" },
+ 	};
+ 
+ 
+@@ -5975,7 +6000,7 @@
+ 		if (p->mid == 0x0038) {
+ 			/* Change Provisioning Session: TLV 0x01 {session_type, activate},
+ 			 * TLV 0x10 {slot, aid_len, aid}. */
+-			uint16_t sl = 2, al = (uint16_t)(1 + aid_len);
++			uint16_t sl = 2, al = (uint16_t)(2 + aid_len);
+ 			pkt[n] = 0x01; memcpy(pkt + n + 1, &sl, 2);
+ 			pkt[n + 3] = p->sess; pkt[n + 4] = p->rd_len;
+ 			n += 5;
