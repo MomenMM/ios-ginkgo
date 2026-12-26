@@ -2786,3 +2786,14 @@ Send APDU (0x003B) SELECT AID / SELECT EF / READ BINARY on basic channel
 for slots 1 and 2, with exact IDL TLVs (including 1-byte TLV lengths and
 channel ID TLV 0x10, which 1005-1007 omitted). Signature
 `uim: request txn N msg MMMM NAME slot S aid A ch C file FFFF (N B)`.
+Found the 1011/1012 `Change Provisioning Session` (0x0038) bug from
+`QMIEnum.h`: QMI error 1 is `MALFORMED_MSG` (3 is `INTERNAL`, 48 is
+`INVALID_ARG`). IDL TLV 0x10 `{slot u8, AID array (u8 size prefix + AID)}`
+has value length `2 + aid_len`, but 1011/1012 declared `1 + aid_len`; also
+physical slot is 0 (Power On slot 0), not 2. Cancelled 1012 CI run
+`51977904272`; added `xnu/patches/1013-ginkgo-sim-provisioning-fix.patch`
+(commit `cdb28c3`, compiled 0/1, verified on `tmp/verify1013/xnu`) with the
+TLV length fixed, slot 0, 19 USIM/ISIM EF probes on session 0 after
+activation, and slot-0 logical-channel/APDU fallbacks. CI watcher
+automatically launched attempt 2 run `51978728797` on head `cdb28c3`
+(`tmp/ci1012-retry.log`).
