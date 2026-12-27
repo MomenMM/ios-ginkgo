@@ -12,10 +12,10 @@ index c2864ab..e2d4267 100644
  bsd/dev/topaz_fw.c			standard
 diff --git a/bsd/dev/ginkgo_touch.c b/bsd/dev/ginkgo_touch.c
 new file mode 100644
-index 0000000..7b5402a
+index 0000000..eb34fa7
 --- /dev/null
 +++ b/bsd/dev/ginkgo_touch.c
-@@ -0,0 +1,661 @@
+@@ -0,0 +1,736 @@
 +/*
 + * ginkgo (Redmi Note 8, SM6125): Novatek NT36672A touch controller on QUPv3 wrapper 0 SE2
 + * (spi@4a88000), reset GPIO87, SPI pins GPIO6-9 (function qup02), all in the TLMM WEST tile.
@@ -88,11 +88,23 @@ index 0000000..7b5402a
 +#define IRQ_DONE        (1u << 0)
 +#define IRQ_ERR         ((7u << 1) | (3u << 24) | (3u << 28))
 +
++/* Touch-storm filter: reject frames with more than 2 contacts, and ignore a
++ * burst once more than 3 new downs arrive within 150 ms, until all contacts
++ * lift (the sliding window keeps blocking rapid tap trains afterwards). */
++#define GT_MAX_CONTACTS 2u
++#define GT_MAX_DOWNS    3u
++#define GT_DOWN_WINDOW_NS (150ull * NSEC_PER_MSEC)
++
 +static struct {
 +	vm_offset_t gcc, se, west;
 +	bool started;
-+	uint32_t active;
-+	unsigned wdt_cnt, press_min, width_min, ghost_skip, rej_log, press_log;
++	uint32_t active, raw_mask;
++	unsigned wdt_cnt, ghost_skip, diag_logs, storm_logs, storm_raw_logs;
++	uint64_t window_ticks, down_at[4];
++	unsigned down_seq;
++	uint64_t storm_frames;
++	bool blocked;
++	unsigned max_x, max_y;
 +	int x[10], y[10];
 +} gt;
 +static int gt_chan;
@@ -449,6 +461,7 @@ index 0000000..7b5402a
 +{
 +	int x[10] = {0}, y[10] = {0};
 +	uint32_t mask = 0;
++	unsigned contacts = 0;
 +
 +	/* Vendor WDT recovery: 11 consecutive frames with bytes 1..6 all 0xFD/0xFE. */
 +	bool wdt = true;
@@ -479,36 +492,69 @@ index 0000000..7b5402a
 +		}
 +		unsigned px = ((unsigned)f[1] << 4) + (f[3] >> 4);
 +		unsigned py = ((unsigned)f[2] << 4) + (f[3] & 0xf);
-+		if (px > 1079 || py > 2339) {
++		if (px > gt.max_x || py > gt.max_y) {
 +			continue;
-+		}
-+		/* Same fields the vendor driver exposes as ABS_MT_TOUCH_MAJOR and
-+		 * ABS_MT_PRESSURE: width is byte 4; force is byte 5 plus byte
-+		 * 63/64 << 8 for the first two slots, clamped to 1000. */
-+		unsigned width = f[4];
-+		unsigned press = f[5] | (i < 2 ? (unsigned)p[i + 63] << 8 : 0);
-+		if (press > 1000) {
-+			press = 1000;
 +		}
 +		if (gt.ghost_skip && px == 576 && py == 234) {
 +			continue;
 +		}
-+		if (press < gt.press_min || width < gt.width_min) {
-+			if (gt.rej_log < 20) {
-+				gt.rej_log++;
-+				printf("SWEET NVT: ignored weak touch p=%u w=%u at %u,%u\n",
-+				    press, width, px, py);
-+			}
-+			continue;
-+		}
-+		if (gt.press_log < 8) {
-+			gt.press_log++;
-+			printf("SWEET NVT: accepted touch p=%u w=%u at %u,%u\n",
-+			    press, width, px, py);
-+		}
 +		mask |= 1u << (id - 1);
 +		x[id - 1] = (int)px;
 +		y[id - 1] = (int)py;
++		contacts++;
++	}
++
++	uint64_t now = mach_absolute_time();
++	uint32_t fresh = mask & ~gt.raw_mask;
++	for (unsigned b = 0; b < 10; b++) {
++		if (fresh & (1u << b)) {
++			gt.down_at[gt.down_seq++ & 3] = now;
++		}
++	}
++	gt.raw_mask = mask;
++	unsigned recent = 0;
++	for (unsigned j = 0; j < 4; j++) {
++		if (gt.down_at[j] != 0 && now - gt.down_at[j] <= gt.window_ticks) {
++			recent++;
++		}
++	}
++	bool storm = contacts > GT_MAX_CONTACTS || recent > GT_MAX_DOWNS;
++	if (storm) {
++		if (!gt.blocked) {
++			gt.blocked = true;
++			gt_report(0, gt.x, gt.y);
++			if (gt.storm_logs < 12) {
++				gt.storm_logs++;
++				printf("SWEET NVT: storm ignored (%s) contacts=%u downs=%u mask=%#x\n",
++				    contacts > GT_MAX_CONTACTS ? "multi-touch" : "tap-burst",
++				    contacts, recent, mask);
++			}
++		}
++		gt.storm_frames++;
++		if (gt.storm_raw_logs < 4) {
++			gt.storm_raw_logs++;
++			printf("SWEET NVT: storm raw[1..60]=");
++			for (unsigned i = 1; i <= 60; i++) {
++				printf("%02x", p[i]);
++			}
++			printf("\n");
++		}
++		return false;
++	}
++	if (gt.blocked) {
++		if (mask != 0) {
++			gt.storm_frames++;
++			return false;
++		}
++		gt.blocked = false;
++	}
++	if (mask != 0 && gt.diag_logs < 4) {
++		gt.diag_logs++;
++		printf("SWEET NVT: frame contacts=%u raw[1..60]=", contacts);
++		for (unsigned i = 1; i <= 60; i++) {
++			printf("%02x", p[i]);
++		}
++		printf("\n");
 +	}
 +	gt_report(mask, x, y);
 +	return false;
@@ -545,24 +591,53 @@ index 0000000..7b5402a
 +	int e = gt_download_fw(fw, fwlen);
 +	uint8_t rs[6] = { 0 };
 +	int tries = 0;
-+	/* Wait past RESET_STATE_INIT (0xA0) to RESET_STATE_REK (0xA1), as vendor
-+	 * nvt_ts_resume() does. Polling the event buffer while the firmware is still
-+	 * initialising/baseline-calibrating produces bogus frames (ghost touches). */
++	unsigned first_state = 0;
++	/* Wait for RESET_STATE_REK (0xA1) or later, as vendor nvt_ts_resume()
++	 * does: polling the event buffer while the firmware is still at
++	 * RESET_STATE_INIT (0xA0) / baseline-calibrating produces bogus frames. */
 +	for (; tries < 100; tries++) {
-+		if (nvt_read(GT_EVT | 0x60, rs, 6) == 0 && rs[1] >= 0xa0 && rs[1] <= 0xaf) {
-+			break;
++		if (nvt_read(GT_EVT | 0x60, rs, 6) == 0) {
++			if (tries == 0) {
++				first_state = rs[1];
++			}
++			if (rs[1] >= 0xa1 && rs[1] <= 0xaf) {
++				break;
++			}
 +		}
 +		gt_sleep_ms(10);
 +	}
-+	printf("SWEET NVT: firmware download err=%d, state %#x after %d tries\n", e, rs[1], tries);
-+	if (e || tries >= 100) {
++	bool rek = tries < 100;
++	printf("SWEET NVT: firmware download err=%d, reset state %#x -> %#x after %d tries (%s)\n",
++	    e, first_state, rs[1], tries, rek ? "REK" : "not REK");
++	if (e) {
 +		return false;
 +	}
-+	/* Vendor nvt_update_firmware() stops at RESET_STATE_INIT (0xA0). The
-+	 * first reports while the firmware settles are the phantom 576,234
-+	 * touch seen before; give it time before polling the event buffer. */
++	/* Vendor nvt_get_fw_info() and nvt_read_pid(): verify the firmware is live
++	 * and take the real panel geometry from it. */
++	uint8_t fi[17] = { 0 }, pid[3] = { 0 };
++	int fe = nvt_read(GT_EVT | 0x78, fi, 17);
++	int pe = nvt_read(GT_EVT | 0x9a, pid, 3);
++	unsigned ax = ((unsigned)fi[5] << 8) | fi[6];
++	unsigned ay = ((unsigned)fi[7] << 8) | fi[8];
++	printf("SWEET NVT: fw info err=%d ver=%#x/~%#x type=%#x grid=%ux%u abs=%ux%u keys=%u pid=%04x\n",
++	    fe, fi[1], fi[2], fi[14], fi[3], fi[4], ax, ay, fi[11],
++	    pe ? 0u : (((unsigned)pid[2] << 8) | pid[1]));
++	if (!fe && fi[1] + fi[2] == 0xff && ax >= 100 && ay >= 100 && ax <= 4095 && ay <= 4095) {
++		gt.max_x = ax;
++		gt.max_y = ay;
++	}
++	if (!rek) {
++		printf("SWEET NVT: RESET_STATE_REK not reached, settling anyway\n");
++	}
++	/* Give the firmware time to settle before polling the event buffer. */
 +	gt_sleep_ms(300);
 +	gt.wdt_cnt = 0;
++	gt.raw_mask = 0;
++	gt.down_seq = 0;
++	for (unsigned j = 0; j < 4; j++) {
++		gt.down_at[j] = 0;
++	}
++	gt.blocked = false;
 +	return true;
 +}
 +
@@ -576,15 +651,14 @@ index 0000000..7b5402a
 +
 +	(void)arg;
 +	(void)result;
-+	gt.press_min = 60;
-+	gt.width_min = 0;
 +	gt.ghost_skip = 1;
++	gt.max_x = 1079;
++	gt.max_y = 2339;
++	nanoseconds_to_absolutetime(GT_DOWN_WINDOW_NS, &gt.window_ticks);
 +	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
-+	(void)PE_parse_boot_argn("sweettouchpress", &gt.press_min, sizeof(gt.press_min));
-+	(void)PE_parse_boot_argn("sweettouchwidth", &gt.width_min, sizeof(gt.width_min));
 +	(void)PE_parse_boot_argn("sweettouchghost", &gt.ghost_skip, sizeof(gt.ghost_skip));
-+	printf("SWEET NVT: thresholds press=%u width=%u ghost_skip=%u\n",
-+	    gt.press_min, gt.width_min, gt.ghost_skip);
++	printf("SWEET NVT: ghost_skip=%u max_contacts=%u max_downs=%u/%llu ms\n",
++	    gt.ghost_skip, GT_MAX_CONTACTS, GT_MAX_DOWNS, GT_DOWN_WINDOW_NS / NSEC_PER_MSEC);
 +	printf("SWEET NVT: starting in %u s\n", delay_s);
 +	gt_sleep_ms(delay_s * 1000u);
 +
@@ -641,7 +715,8 @@ index 0000000..7b5402a
 +			printf("SWEET NVT: persistent SPI errors, backing off\n");
 +		}
 +		if ((++ticks % 6000u) == 0) {
-+			printf("SWEET NVT: frames=%llu recoveries=%u errs=%u\n", frames, recoveries, errs);
++			printf("SWEET NVT: frames=%llu recoveries=%u errs=%u storms=%llu\n",
++			    frames, recoveries, errs, gt.storm_frames);
 +		}
 +		if (recover) {
 +			printf("SWEET NVT: IC recovery marker, reloading\n");
