@@ -15,7 +15,7 @@ new file mode 100644
 index 0000000..7b5402a
 --- /dev/null
 +++ b/bsd/dev/ginkgo_touch.c
-@@ -0,0 +1,616 @@
+@@ -0,0 +1,661 @@
 +/*
 + * ginkgo (Redmi Note 8, SM6125): Novatek NT36672A touch controller on QUPv3 wrapper 0 SE2
 + * (spi@4a88000), reset GPIO87, SPI pins GPIO6-9 (function qup02), all in the TLMM WEST tile.
@@ -92,7 +92,7 @@ index 0000000..7b5402a
 +	vm_offset_t gcc, se, west;
 +	bool started;
 +	uint32_t active;
-+	unsigned wdt_cnt;
++	unsigned wdt_cnt, press_min, width_min, ghost_skip, rej_log, press_log;
 +	int x[10], y[10];
 +} gt;
 +static int gt_chan;
@@ -482,6 +482,30 @@ index 0000000..7b5402a
 +		if (px > 1079 || py > 2339) {
 +			continue;
 +		}
++		/* Same fields the vendor driver exposes as ABS_MT_TOUCH_MAJOR and
++		 * ABS_MT_PRESSURE: width is byte 4; force is byte 5 plus byte
++		 * 63/64 << 8 for the first two slots, clamped to 1000. */
++		unsigned width = f[4];
++		unsigned press = f[5] | (i < 2 ? (unsigned)p[i + 63] << 8 : 0);
++		if (press > 1000) {
++			press = 1000;
++		}
++		if (gt.ghost_skip && px == 576 && py == 234) {
++			continue;
++		}
++		if (press < gt.press_min || width < gt.width_min) {
++			if (gt.rej_log < 20) {
++				gt.rej_log++;
++				printf("SWEET NVT: ignored weak touch p=%u w=%u at %u,%u\n",
++				    press, width, px, py);
++			}
++			continue;
++		}
++		if (gt.press_log < 8) {
++			gt.press_log++;
++			printf("SWEET NVT: accepted touch p=%u w=%u at %u,%u\n",
++			    press, width, px, py);
++		}
 +		mask |= 1u << (id - 1);
 +		x[id - 1] = (int)px;
 +		y[id - 1] = (int)py;
@@ -525,14 +549,21 @@ index 0000000..7b5402a
 +	 * nvt_ts_resume() does. Polling the event buffer while the firmware is still
 +	 * initialising/baseline-calibrating produces bogus frames (ghost touches). */
 +	for (; tries < 100; tries++) {
-+		if (nvt_read(GT_EVT | 0x60, rs, 6) == 0 && rs[1] >= 0xa1 && rs[1] <= 0xaf) {
++		if (nvt_read(GT_EVT | 0x60, rs, 6) == 0 && rs[1] >= 0xa0 && rs[1] <= 0xaf) {
 +			break;
 +		}
 +		gt_sleep_ms(10);
 +	}
 +	printf("SWEET NVT: firmware download err=%d, state %#x after %d tries\n", e, rs[1], tries);
++	if (e || tries >= 100) {
++		return false;
++	}
++	/* Vendor nvt_update_firmware() stops at RESET_STATE_INIT (0xA0). The
++	 * first reports while the firmware settles are the phantom 576,234
++	 * touch seen before; give it time before polling the event buffer. */
++	gt_sleep_ms(300);
 +	gt.wdt_cnt = 0;
-+	return e == 0 && tries < 100;
++	return true;
 +}
 +
 +static void
@@ -545,7 +576,15 @@ index 0000000..7b5402a
 +
 +	(void)arg;
 +	(void)result;
++	gt.press_min = 60;
++	gt.width_min = 0;
++	gt.ghost_skip = 1;
 +	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
++	(void)PE_parse_boot_argn("sweettouchpress", &gt.press_min, sizeof(gt.press_min));
++	(void)PE_parse_boot_argn("sweettouchwidth", &gt.width_min, sizeof(gt.width_min));
++	(void)PE_parse_boot_argn("sweettouchghost", &gt.ghost_skip, sizeof(gt.ghost_skip));
++	printf("SWEET NVT: thresholds press=%u width=%u ghost_skip=%u\n",
++	    gt.press_min, gt.width_min, gt.ghost_skip);
 +	printf("SWEET NVT: starting in %u s\n", delay_s);
 +	gt_sleep_ms(delay_s * 1000u);
 +
@@ -580,6 +619,12 @@ index 0000000..7b5402a
 +	gt_se_init();
 +	if (!fw || !gt_ic_start(fw, fwlen)) {
 +		goto out;
++	}
++	/* Drop the first few buffered frames while the firmware starts reporting. */
++	for (int i = 0; i < 8; i++) {
++		uint8_t junk[67];
++		(void)nvt_read(GT_EVT, junk, 66);
++		gt_sleep_ms(8);
 +	}
 +	printf("SWEET NVT: touch running (event buffer %#x, polling)\n", GT_EVT);
 +	unsigned errs = 0, ticks = 0, recoveries = 0;
