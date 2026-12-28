@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vizPilot <vizpilot@local>
+Date: Tue, 29 Dec 2026 00:00:00 +0400
+Subject: [PATCH] 1016: ginkgo GPU - UBWC highest bank bit 14, trace ioctl/submit and NVT init
+
+SM6125's DPU UBWC_CFG (and downstream trinket-gpu.dtsi /
+sm6125_data.highest_bank_bit) uses highest_bank_bit 14 while the
+Adreno 610 driver still programmed 13 (RB/TPL1/SP NC_MODE 0x9, UCHE
+0x800000, and HIGHEST_BANK_BIT param 13), which makes GPU frames
+unreadable by the DPU. Linux a6xx_set_ubwc_config() encodes hbb-13=1 as
+hbb_lo=1, giving NC_MODE 0xb and UCHE BIT(23)|BIT(21) = 0xa00000 with
+min_acc_len_64b=1 and ubwc_mode=1; report 14 from the parameter query.
+
+Also add focused diagnostics for the boot that stops logging right
+after "SWEET NVT: firmware found": per-step NVT init progress lines,
+per-ioctl request/result lines (first 128) including gem_new, submit,
+wait_fence, surface, client memory type, and submit pre/kick register
+state with gpuWait timeout reporting.
+---
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -1042,11 +1042,20 @@
+ 	gpu_wr(0x90E, 47);                              /* CP_MEM_POOL_DBG_ADDR */
+ 	gpu_wr(0x50B, 0xffffffff);                      /* RBBM_PERFCTR_GPU_BUSY_MASKED */
+ 	gpu_wr(0x8D0, 0);                               /* CP_PERFCTR_CP_SEL0 */
+-	gpu_wr(0x8e08, 0x9);                            /* RB_NC_MODE_CNTL */
+-	gpu_wr(0xb604, 0x9);                            /* TPL1_NC_MODE_CNTL */
+-	gpu_wr(0xae02, 0x9);                            /* SP_NC_MODE_CNTL */
+-	gpu_wr(0xE01, 1u << 23);                        /* UCHE_MODE_CNTL */
++	/*
++	 * ginkgo: SM6125 DPU UBWC_CFG (highest_bank_bit) is 14, matching downstream
++	 * trinket-gpu.dtsi and sm6125_data.highest_bank_bit.  Linux a6xx_set_ubwc_config()
++	 * encodes hbb - 13 as hbb_lo/hbb_hi in the NC_MODE registers: with hbb_lo = 1
++	 * (and the same min_acc_len_64b = 1 used below) the values are 0xb for
++	 * RB/TPL1/SP and 0xa00000 (BIT(23) | BIT(21)) for UCHE.  HBB 13 (0x9 / 0x800000)
++	 * makes GPU UBWC output unreadable by the DPU.
++	 */
++	gpu_wr(0x8e08, 0xb);                            /* RB_NC_MODE_CNTL: hbb_lo 1, min_acc_len_64b, ubwc_mode */
++	gpu_wr(0xb604, 0xb);                            /* TPL1_NC_MODE_CNTL */
++	gpu_wr(0xae02, 0xb);                            /* SP_NC_MODE_CNTL */
++	gpu_wr(0xE01, 0xa00000);                        /* UCHE_MODE_CNTL: min_acc_len_64b << 23, hbb_lo << 21 */
+ 	gpu_wr(0x534, 0);                               /* RBBM_NC_MODE_CNTL */
++	IOLog("TopazGPU: ubwc: highest bank bit 14, NC_MODE RB/TPL1/SP 0xb, UCHE 0xa00000\n");
+ }
+ 
+ static bool
+@@ -1144,7 +1153,7 @@
+ 	case 0x08: case 0x09: case 0x0a: case 0x11:             /* PP_PGTABLE FAULTS SUSPENDS RAYTRACING */
+ 		*value = 0;
+ 		return true;
+-	case 0x10: *value = 13; return true;                    /* HIGHEST_BANK_BIT (a6xx_calc_ubwc_config a610) */
++	case 0x10: *value = 14; return true;                    /* HIGHEST_BANK_BIT: ginkgo DPU UBWC_CFG 14 (was 13) */
+ 	case 0x12: *value = 7; return true;                     /* UBWC_SWIZZLE */
+ 	case 0x13: *value = 0; return true;                     /* MACROTILE_MODE */
+ 	default:
+@@ -1224,15 +1233,30 @@
+ redwood_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
+ {
+ 	uint32_t need = 4 * count + 5;
++	static uint32_t traced;
++	bool trace;
+ 
+ 	if (!ready) {
++		static uint32_t not_ready;
++		if (not_ready++ < 8) {
++			IOLog("TopazGPU: submit called while not ready\n");
++		}
+ 		return 0;
+ 	}
+ 	IOLockLock(hw_lock);
++	trace = traced++ < 64;
++	if (trace) {
++		IOLog("TopazGPU: submit #%u pre: count %u need %u rptr %u wptr %u free %u first %#llx words %u RBBM_STATUS %08x\n",
++		    traced, count, need, gpu_rd(0x806), wptr % RB_DWORDS, ring_free(), count ? addresses[0] : 0,
++		    count ? words[0] : 0, gpu_rd(0x210));
++	}
+ 	for (int spin = 0; ring_free() < need && spin < 20000; spin++) {
+ 		IODelay(100);
+ 	}
+ 	if (ring_free() < need) {
++		IOLog("TopazGPU: ring full: rptr %u wptr %u free %u need %u\n", gpu_rd(0x806), wptr % RB_DWORDS,
++		    ring_free(), need);
++		redwood_gpu_report("ring full");
+ 		IOLockUnlock(hw_lock);
+ 		return 0;
+ 	}
+@@ -1252,6 +1276,10 @@
+ 	emit((uint32_t)(mem.iova >> 32));
+ 	emit(fence);
+ 	kick();
++	if (trace) {
++		IOLog("TopazGPU: submit #%u kicked: fence %u rptr %u wptr %u RBBM_STATUS %08x CP_HW_FAULT %08x\n",
++		    traced, fence, gpu_rd(0x806), wptr % RB_DWORDS, gpu_rd(0x210), gpu_rd(0x821));
++	}
+ 	IOLockUnlock(hw_lock);
+ 	return fence;
+ }
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -198,6 +198,7 @@
+ gpuWait(uint32_t fence, uint64_t milliseconds)
+ {
+ 	uint64_t began = mach_absolute_time(), patience;
++	static uint32_t timeouts;
+ 
+ 	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
+ 	for (bool waited = false;; waited = true) {
+@@ -219,6 +220,12 @@
+ 		gGPUReported = true;
+ 		redwood_gpu_report("no answer");
+ 	}
++	if (milliseconds != 0 && timeouts++ < 8) {
++		IOLog("RedwoodGPU: gpuWait timeout fence %u (done %u, waited %llu ms of %llu ms)\n", fence,
++		    redwood_gpu_done(fence) ? 1 : 0,
++		    (mach_absolute_time() - began) / 1000000ull, milliseconds);
++		redwood_gpu_report("wait timeout");
++	}
+ 	return false;
+ }
+ 
+@@ -809,10 +816,12 @@
+ 			IOLog("RedwoodGPU: the GPU pool has no %llu bytes left\n", size);
+ 			return kIOReturnNoMemory;
+ 		}
++		IOLog("RedwoodGPU: pool gem_new %llu -> pa %#llx va %p\n", size, pa, va);
+ 		bzero(va, (size_t) size);
+ 		IOMemoryDescriptor * pm = topaz_gpu_pool_md(pa, size);
+ 		IOLockLock(gGPULock);
+ 		b = pm != NULL ? newBuffer(pm, 0, size, request->flags, &request->handle) : NULL;
++		IOLog("RedwoodGPU: pool gem_new newBuffer -> %p handle %u\n", b, request->handle);
+ 		if (b != NULL) {
+ 			b->memory = pm;
+ 			b->kernel = (uint8_t *) va;
+@@ -1213,6 +1222,10 @@
+ 		ret = kIOReturnSuccess;
+ 	}
+ 	IOLockUnlock(gGPULock);
++	if (type != 0 && type <= 64) {
++		IOLog("RedwoodGPU: clientMemoryForType %u -> ret %#x memory %p options %#x\n", type, (unsigned) ret,
++		    ret == kIOReturnSuccess ? (void *)*memory : NULL, (unsigned) (ret == kIOReturnSuccess ? *options : 0));
++	}
+ 	return ret;
+ }
+ 
+@@ -1247,25 +1260,51 @@
+ 	}
+ 	bzero(&r, sizeof(r));
+ 	memcpy(&r, args->structureInput, size);
++	static uint32_t calls;
++	uint32_t call = calls++;
++	bool trace = call < 128;
++	if (trace) {
++		IOLog("RedwoodGPU: ioctl #%u sel=%#x size=%zu\n", call, selector, size);
++	}
+ 
+ 	switch (selector) {
+ 	case kMsmGetParam:
+ 		ret = redwood_gpu_parameter(r.param.param, &r.param.value) ? kIOReturnSuccess : kIOReturnBadArgument;
++		if (trace) {
++			IOLog("RedwoodGPU:   get_param %#x -> %#llx ret %#x\n", r.param.param, r.param.value, (unsigned) ret);
++		}
+ 		break;
+ 	case kMsmSetParam:                              /* the program's name, for Linux's lists of who uses the GPU */
++		if (trace) {
++			IOLog("RedwoodGPU:   set_param %#x = %#llx\n", r.param.param, r.param.value);
++		}
++		break;
+ 	case kMsmGemCpuFini:
+ 	case kMsmSubmitQueueClose:
+ 		break;
+ 	case kMsmGemNew:
++		if (trace) {
++			IOLog("RedwoodGPU:   gem_new size=%llu flags=%#x\n", r.gemNew.size, r.gemNew.flags);
++		}
+ 		ret = gemNew(&r.gemNew);
++		if (trace || ret != kIOReturnSuccess) {
++			IOLog("RedwoodGPU:   gem_new -> handle %u ret %#x\n", r.gemNew.handle, (unsigned) ret);
++		}
+ 		break;
+ 	case kMsmGemInfo:
+ 		ret = gemInfo(&r.gemInfo);
++		if (trace || ret != kIOReturnSuccess) {
++			IOLog("RedwoodGPU:   gem_info handle %u info %#x -> %#llx ret %#x\n", r.gemInfo.handle,
++			    r.gemInfo.info, r.gemInfo.value, (unsigned) ret);
++		}
+ 		break;
+ 	case kMsmGemCpuPrep:                            /* is the GPU done with a buffer: with all it has been given, here */
+ 		waitBegan = mach_absolute_time();
+ 		IOLockLock(gGPULock);
+ 		patience = (r.cpuPrep.op & MSM_PREP_NOSYNC) ? 0 : millisecondsUntil(&r.cpuPrep.timeout);
++		if (trace) {
++			IOLog("RedwoodGPU:   cpu_prep handle %u op %#x patience %llu\n", r.cpuPrep.handle, r.cpuPrep.op, patience);
++		}
+ 		if (!gpuWait(redwood_gpu_last(), patience)) {
+ 			ret = kIOReturnBusy;
+ 			if (patience == 0 && !(r.cpuPrep.op & MSM_PREP_NOSYNC)) {
+@@ -1276,12 +1315,21 @@
+ 		slowWait("cpu-prep", waitBegan);
+ 		break;
+ 	case kMsmGemSubmit:
++		if (trace || r.submit.nr_cmds == 0 || r.submit.nr_cmds > 32 || r.submit.nr_bos == 0 || r.submit.nr_bos > 64) {
++			IOLog("RedwoodGPU:   gem_submit flags %#x bos %u cmds %u\n", r.submit.flags, r.submit.nr_bos, r.submit.nr_cmds);
++		}
+ 		ret = submit(&r.submit);
++		if (trace || ret != kIOReturnSuccess) {
++			IOLog("RedwoodGPU:   gem_submit -> fence %u ret %#x\n", r.submit.fence, (unsigned) ret);
++		}
+ 		break;
+ 	case kMsmWaitFence:
+ 		waitBegan = mach_absolute_time();
+ 		IOLockLock(gGPULock);
+ 		patience = millisecondsUntil(&r.waitFence.timeout);
++		if (trace) {
++			IOLog("RedwoodGPU:   wait_fence %u patience %llu\n", r.waitFence.fence, patience);
++		}
+ 		if (!gpuWait(r.waitFence.fence, patience)) {
+ 			ret = kIOReturnTimeout;
+ 			if (patience == 0) {
+@@ -1296,6 +1344,9 @@
+ 		break;
+ 	case kMsmSubmitQueueNew:
+ 		r.queue.id = ++fNextQueue;
++		if (trace) {
++			IOLog("RedwoodGPU:   submitqueue_new -> %u\n", r.queue.id);
++		}
+ 		break;
+ 	case kMsmSubmitQueueQuery:                      /* how often the GPU has faulted on this client's commands */
+ 		if (r.query.data != 0 && r.query.len >= sizeof(zero)) {
+@@ -1312,9 +1363,19 @@
+ 			reap();
+ 		}
+ 		IOLockUnlock(gGPULock);
++		if (trace || ret != kIOReturnSuccess) {
++			IOLog("RedwoodGPU:   gem_close handle %u ret %#x\n", r.close.handle, (unsigned) ret);
++		}
+ 		break;
+ 	case kRedwoodSurface:
++		if (trace) {
++			IOLog("RedwoodGPU:   surface %u\n", r.surface.surface);
++		}
+ 		ret = surfaceBuffer(&r.surface);
++		if (trace || ret != kIOReturnSuccess) {
++			IOLog("RedwoodGPU:   surface -> handle %u %ux%u %u bytes ret %#x\n", r.surface.handle,
++			    r.surface.width, r.surface.height, r.surface.size, (unsigned) ret);
++		}
+ 		break;
+ 	case kRedwoodShow:
+ 		ret = show(&r.show);
+@@ -1324,6 +1385,9 @@
+ 		ret = kIOReturnUnsupported;
+ 		break;
+ 	}
++	if (trace) {
++		IOLog("RedwoodGPU: ioctl #%u sel=%#x -> ret %#x\n", call, selector, (unsigned) ret);
++	}
+ 	if (ret == kIOReturnSuccess && args->structureOutput != NULL) {
+ 		if (args->structureOutputSize > size) {
+ 			args->structureOutputSize = (uint32_t) size;
+--- a/bsd/dev/ginkgo_touch.c
++++ b/bsd/dev/ginkgo_touch.c
+@@ -653,9 +653,13 @@
+ 	}
+ 	printf("SWEET NVT: firmware %s (%u bytes)\n", fw ? "found in the device tree" : "MISSING", fwlen);
+ 
++	printf("SWEET NVT: progress: mapping GCC/TLMM/SE2\n");
+ 	gt.gcc = ml_io_map(GT_GCC_PA, 0x80000);
++	printf("SWEET NVT: progress: GCC mapped %#lx\n", (unsigned long)gt.gcc);
+ 	gt.west = ml_io_map(GT_TLMM_WEST_PA, 0x5a000);
++	printf("SWEET NVT: progress: TLMM mapped %#lx\n", (unsigned long)gt.west);
+ 	gt.se = ml_io_map(GT_SE2_PA, 0x4000);
++	printf("SWEET NVT: progress: SE2 mapped %#lx\n", (unsigned long)gt.se);
+ 	if (!gt.gcc || !gt.west || !gt.se) {
+ 		printf("SWEET NVT: MMIO mapping failed\n");
+ 		goto out;
+@@ -664,16 +668,20 @@
+ 		printf("SWEET NVT: SE2 clock did not come up\n");
+ 		goto out;
+ 	}
++	printf("SWEET NVT: progress: clocks up\n");
+ 	if (((gt_rd(gt.se, 0x68) >> 8) & 0xffu) != 1u) {
+ 		printf("SWEET NVT: SE2 is not an SPI engine (fw %#x)\n", gt_rd(gt.se, 0x68));
+ 		goto out;
+ 	}
++	printf("SWEET NVT: progress: SE2 SPI fw %#x\n", gt_rd(gt.se, 0x68));
+ 	for (unsigned p = 6; p <= 9; p++) {
+ 		gt_pin_cfg(p, 1, 0, 2, 0);              /* qup02 SPI, 6 mA, no pull */
+ 	}
+ 	gt_pin_cfg(GT_PIN_IRQ, 0, 0, 3, 0);
+ 	gt_se_init();
++	printf("SWEET NVT: progress: SE2 init done, starting IC\n");
+ 	if (!fw || !gt_ic_start(fw, fwlen)) {
++		printf("SWEET NVT: IC start failed or firmware missing\n");
+ 		goto out;
+ 	}
+ 	/* Drop the first few buffered frames while the firmware starts reporting. */
