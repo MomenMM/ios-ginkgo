@@ -16,11 +16,12 @@ CC="clang --target=aarch64-none-elf"
 LD=aarch64-linux-gnu-gcc
 OBJCOPY=aarch64-linux-gnu-objcopy
 CFLAGS="-O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -fno-jump-tables -Wall -Wextra -Wno-unused-command-line-argument"
-DTBDIR=${DTBDIR:-../../../dtb/stock}
-MKBOOTIMG=${MKBOOTIMG:-python3 /home/usuario/ios-port-ginkgo/dl/mkbootimg/src/mkbootimg.py}
+ROOT=$(cd .. && pwd)
+DTBDIR=${DTBDIR:-out/dtb}
+MKBOOTIMG=${MKBOOTIMG:-mkbootimg}
 SRCS="start.S shim.c console.c mmu.c fdt.c loader.c emmc.c touch.c"
 mkdir -p out
-TSFW=${TSFW:-/home/usuario/ios-port-ginkgo/dl/tsfw/novatek_ts_tianma_fw.bin}
+TSFW=${TSFW:-$ROOT/../ginkgo-data/gdump-pulled/fw/novatek_ts_tianma_fw.bin}
 if [ -f "$TSFW" ]; then
 	python3 -I - "$TSFW" out/tsfw.c <<'PYEOF'
 import sys
@@ -64,4 +65,8 @@ $MKBOOTIMG --header_version 2 --kernel out/Image --ramdisk out/ramdisk.bin \
 # v0: DTBs appended to the (uncompressed) kernel, as the stock Image.gz-dtb does
 cat out/Image "$DTBDIR/all.dtb" > out/Image-dtb
 $MKBOOTIMG --header_version 0 --kernel out/Image-dtb --ramdisk out/ramdisk.bin $COMMON -o out/ginkgo-v0.img
-ls -l out/Image out/ginkgo-v0.img out/ginkgo-v2.img
+# v0gz: header v0 with gzip'd Image + appended DTBs (the form ginkgo's ABL boots)
+gzip -9 -c out/Image > out/Image-gz
+cat out/Image-gz "$DTBDIR/all.dtb" > out/Image-gz-dtb
+$MKBOOTIMG --header_version 0 --kernel out/Image-gz-dtb --ramdisk out/ramdisk.bin $COMMON -o out/ginkgo-v0gz.img
+ls -l out/Image out/ginkgo-v0.img out/ginkgo-v2.img out/ginkgo-v0gz.img
