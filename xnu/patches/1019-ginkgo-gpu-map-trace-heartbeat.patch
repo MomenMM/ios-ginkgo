@@ -1,0 +1,186 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index e6ce5e6..c0849ec 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1266,6 +1266,7 @@ static uint64_t _Atomic sweet_log_total;
+ static int sweet_log_chan;
+ static uint32_t sweet_log_secs = SWEET_LOG_SECS;
+ static int sweet_log_ticks;
++static int sweet_log_beat;
+ static uint64_t sweet_log_flushed;
+ static uint64_t sweet_log_seq;
+ 
+@@ -1387,7 +1388,9 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 	for (;;) {
+ 		(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", sweet_log_ticks);
+ 		uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
+-		if (total == sweet_log_flushed) {
++		bool newlog = total != sweet_log_flushed;
++
++		if (!newlog && !sweet_log_beat) {
+ 			continue;
+ 		}
+ 		uint64_t ns = 0;
+@@ -1395,8 +1398,13 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 		int tn;
+ 
+ 		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+-		tn = snprintf(tick, sizeof(tick), "SWEET TICK %llu ms flush %llu\n",
+-		    (unsigned long long)(ns / NSEC_PER_MSEC), (unsigned long long)(sweet_log_seq + 1));
++		if (newlog) {
++			tn = snprintf(tick, sizeof(tick), "SWEET TICK %llu ms flush %llu\n",
++			    (unsigned long long)(ns / NSEC_PER_MSEC), (unsigned long long)(sweet_log_seq + 1));
++		} else {
++			tn = snprintf(tick, sizeof(tick), "SWEET BEAT %llu ms\n",
++			    (unsigned long long)(ns / NSEC_PER_MSEC));
++		}
+ 		if (tn > 0 && tn < (int)sizeof(tick)) {
+ 			sweet_log_append(tick, tn);
+ 		}
+@@ -1466,6 +1474,7 @@ sweet_log_start(void)
+ 	if (sweet_log_ticks < 1) {
+ 		sweet_log_ticks = 1;
+ 	}
++	PE_parse_boot_argn("ufsbeat", &sweet_log_beat, sizeof(sweet_log_beat));
+ 	if (kernel_thread_start(sweet_log_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 163fce1..8ec88b7 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -69,6 +69,9 @@ extern "C" {
+ #include <IOKit/assert.h>
+ 
+ #include "IOServicePrivate.h"
++#include <libkern/libkern.h>
++
++extern "C" void sweet_log_sync(const char * tag);
+ #include "IOKitKernelInternal.h"
+ 
+ #define SCALAR64(x) ((io_user_scalar_t)((unsigned int)x))
+@@ -1944,15 +1947,40 @@ IOUserClient::mapClientMemory64(
+ 	IOOptionBits        options = 0;
+ 	IOMemoryDescriptor * memory = NULL;
+ 	IOMemoryMap *       map = NULL;
++	const char *        className = getMetaClass()->getClassName();
++	bool                trace = className != NULL && strcmp(className, "RedwoodGPUUserClient") == 0;
++	char                tag[64];
+ 
++	if (trace) {
++		IOLog("RedwoodGPU: mapClientMemory64 type %u flags %#x\n", (unsigned) type, (unsigned) mapFlags);
++		snprintf(tag, sizeof(tag), "ucmap-%u-enter", (unsigned) type);
++		sweet_log_sync(tag);
++	}
+ 	err = clientMemoryForType((UInt32) type, &options, &memory );
++	if (trace) {
++		IOLog("RedwoodGPU: mapClientMemory64 type %u client memory err %#x memory %p options %#x\n",
++		    (unsigned) type, (unsigned) err, (void *) memory, (unsigned) options);
++		snprintf(tag, sizeof(tag), "ucmap-%u-client-%x", (unsigned) type, (unsigned) err);
++		sweet_log_sync(tag);
++	}
+ 
+ 	if (memory && (kIOReturnSuccess == err)) {
+ 		FAKE_STACK_FRAME(getMetaClass());
+ 
+ 		options = (options & ~kIOMapUserOptionsMask)
+ 		    | (mapFlags & kIOMapUserOptionsMask);
++		if (trace) {
++			snprintf(tag, sizeof(tag), "ucmap-%u-create-enter", (unsigned) type);
++			sweet_log_sync(tag);
++		}
+ 		map = memory->createMappingInTask( task, atAddress, options );
++		if (trace) {
++			IOLog("RedwoodGPU: mapClientMemory64 type %u map %p addr %#llx size %#llx\n", (unsigned) type,
++			    (void *) map, map != NULL ? (unsigned long long) map->getAddress() : 0,
++			    map != NULL ? (unsigned long long) map->getSize() : 0);
++			snprintf(tag, sizeof(tag), "ucmap-%u-create-%s", (unsigned) type, map != NULL ? "ok" : "fail");
++			sweet_log_sync(tag);
++		}
+ 		memory->release();
+ 
+ 		FAKE_STACK_FRAME_END();
+@@ -4682,14 +4710,31 @@ is_io_connect_map_memory_into_task
+ 		return kIOReturnBadArgument;
+ 	}
+ 
++	const char *className = client->getMetaClass()->getClassName();
++	bool trace = className != NULL && strcmp(className, "RedwoodGPUUserClient") == 0
++	    && memory_type >= 34 && memory_type <= 128;
++	char tag[48];
++
++	if (trace) {
++		snprintf(tag, sizeof(tag), "usmap-%u-enter", (unsigned) memory_type);
++		sweet_log_sync(tag);
++	}
+ 	IOStatisticsClientCall();
+ 	if (client->defaultLocking) {
+ 		IORWLockWrite(&client->lock);
+ 	}
++	if (trace) {
++		snprintf(tag, sizeof(tag), "usmap-%u-locked", (unsigned) memory_type);
++		sweet_log_sync(tag);
++	}
+ 	map = client->mapClientMemory64( memory_type, into_task, flags, *address );
+ 	if (client->defaultLocking) {
+ 		IORWLockUnlock(&client->lock);
+ 	}
++	if (trace) {
++		snprintf(tag, sizeof(tag), "usmap-%u-map-%s", (unsigned) memory_type, map != NULL ? "ok" : "fail");
++		sweet_log_sync(tag);
++	}
+ 
+ 	if (map) {
+ 		*address = map->getAddress();
+@@ -4721,6 +4766,10 @@ is_io_connect_map_memory_into_task
+ 	} else {
+ 		err = kIOReturnBadArgument;
+ 	}
++	if (trace) {
++		snprintf(tag, sizeof(tag), "usmap-%u-done-%x", (unsigned) memory_type, (unsigned) err);
++		sweet_log_sync(tag);
++	}
+ 
+ 	return err;
+ }
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 56772ea..90c0fe6 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -1226,7 +1226,13 @@ RedwoodGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, I
+ {
+ 	struct gpu_buffer * b;
+ 	IOReturn ret = kIOReturnBadArgument;
++	bool trace = type >= 34 && type <= 128;
++	char tag[48];
+ 
++	if (trace) {
++		snprintf(tag, sizeof(tag), "cmft-%u-enter", (unsigned) type);
++		sweet_log_sync(tag);
++	}
+ 	IOLockLock(gGPULock);
+ 	b = buffer(type);
+ 	if (b != NULL) {
+@@ -1239,6 +1245,12 @@ RedwoodGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, I
+ 		ret = kIOReturnSuccess;
+ 	}
+ 	IOLockUnlock(gGPULock);
++	if (trace) {
++		snprintf(tag, sizeof(tag), "cmft-%u-%s-opts-%x", (unsigned) type,
++		    ret == kIOReturnSuccess ? "ok" : "bad",
++		    (unsigned) (ret == kIOReturnSuccess ? *options : 0));
++		sweet_log_sync(tag);
++	}
+ 	if (type != 0 && type <= 64) {
+ 		IOLog("RedwoodGPU: clientMemoryForType %u -> ret %#x memory %p options %#x\n", type, (unsigned) ret,
+ 		    ret == kIOReturnSuccess ? (void *)*memory : NULL, (unsigned) (ret == kIOReturnSuccess ? *options : 0));
+@@ -1366,6 +1378,9 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 		slowWait("fence", waitBegan);
+ 		break;
+ 	case kMsmGemMadvise:
++		if (trace) {
++			IOLog("RedwoodGPU:   gem_madvise handle %u madv %u\n", r.madvise.handle, r.madvise.madv);
++		}
+ 		r.madvise.retained = 1;
+ 		break;
+ 	case kMsmSubmitQueueNew:
