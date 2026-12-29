@@ -1,0 +1,343 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index a0095b0..e6ce5e6 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1265,9 +1265,14 @@ static char sweet_log_ring[SWEET_LOG_SIZE];
+ static uint64_t _Atomic sweet_log_total;
+ static int sweet_log_chan;
+ static uint32_t sweet_log_secs = SWEET_LOG_SECS;
++static int sweet_log_ticks;
++static uint64_t sweet_log_flushed;
++static uint64_t sweet_log_seq;
+ 
+ /* Called for all console output, any context: never blocks. */
+ void sweet_log_append(const char *c, int size);
++void sweet_log_sync(const char *tag);
++void sweet_log_panic_flush(void);
+ 
+ void
+ sweet_log_append(const char *c, int size)
+@@ -1317,60 +1322,132 @@ struct sweet_log_header {
+ 	uint64_t total, seq;
+ };
+ 
++/* Write ring bytes since sweet_log_flushed plus the header; caller serializes (or panic halt). */
++static int
++sweet_log_write(bool quiet)
++{
++	uint64_t base = su.first_block + su.nblocks - SWEET_LOG_BLOCKS;
++	void *bounce = (void *)(su.dma + DMA_BOUNCE);
++	uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
++	uint64_t pos = sweet_log_flushed;
++	uint64_t saved_bytes = em_stat_bytes, saved_ns = em_stat_ns;
++	uint32_t saved_reqs = em_stat_reqs;
++	int error = 0;
++
++	if (!su.writable || su.nblocks < 2 * SWEET_LOG_BLOCKS) {
++		return EPERM;
++	}
++	if (total - pos >= SWEET_LOG_SIZE) {
++		pos = total - SWEET_LOG_SIZE;
++	}
++	if (quiet) {
++		em_stat_bytes = em_stat_ns = 0;
++		em_stat_reqs = 0;
++	}
++	while (pos < total && !error) {
++		uint32_t off = (uint32_t)(pos % SWEET_LOG_SIZE);
++		uint32_t blk = off / UFS_BLOCK;
++		uint64_t need = ((uint64_t)off % UFS_BLOCK + (total - pos) + UFS_BLOCK - 1) / UFS_BLOCK;
++		uint32_t n = (uint32_t)MIN(MIN(need, (uint64_t)(SWEET_LOG_SIZE / UFS_BLOCK - blk)),
++		    (uint64_t)(BOUNCE_SIZE / UFS_BLOCK));
++		memcpy(bounce, sweet_log_ring + (uint64_t)blk * UFS_BLOCK, n * UFS_BLOCK);
++		error = ufs_write_blocks(base + 1 + blk, n);
++		pos += (uint64_t)(blk + n) * UFS_BLOCK - off;
++	}
++	if (!error) {
++		struct sweet_log_header h = {
++			.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
++			.version = 1, .size = SWEET_LOG_SIZE, .total = total, .seq = ++sweet_log_seq,
++		};
++		bzero(bounce, UFS_BLOCK);
++		memcpy(bounce, &h, sizeof(h));
++		error = ufs_write_blocks(base, 1);
++	}
++	if (!error && !quiet) {
++		error = ufs_sync_cache();
++	}
++	if (quiet) {
++		em_stat_bytes = saved_bytes;
++		em_stat_ns = saved_ns;
++		em_stat_reqs = saved_reqs;
++	}
++	if (!error) {
++		sweet_log_flushed = total;
++	}
++	return error;
++}
++
+ static void
+ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	uint64_t base = su.first_block + su.nblocks - SWEET_LOG_BLOCKS;
+-	uint64_t flushed = 0, seq = 0;
+-	void *bounce = (void *)(su.dma + DMA_BOUNCE);
+ 
+ 	printf("SWEET LOG: console log to the last %u KiB of the partition (block 0x%llx)\n",
+ 	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, base);
+ 	for (;;) {
+-		(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", hz * (int)sweet_log_secs);
++		(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", sweet_log_ticks);
+ 		uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
+-		if (total == flushed) {
++		if (total == sweet_log_flushed) {
+ 			continue;
+ 		}
+-		uint64_t pos = total - flushed >= SWEET_LOG_SIZE ? total - SWEET_LOG_SIZE : flushed;
+-		int error = 0;
+-
+-		lck_mtx_lock(&sweet_ufs_lock);
+-		while (pos < total && !error) {
+-			uint32_t off = (uint32_t)(pos % SWEET_LOG_SIZE);
+-			uint32_t blk = off / UFS_BLOCK;
+-			uint64_t need = ((uint64_t)off % UFS_BLOCK + (total - pos) + UFS_BLOCK - 1) / UFS_BLOCK;
+-			uint32_t n = (uint32_t)MIN(MIN(need, (uint64_t)(SWEET_LOG_SIZE / UFS_BLOCK - blk)),
+-			    (uint64_t)(BOUNCE_SIZE / UFS_BLOCK));
+-			memcpy(bounce, sweet_log_ring + (uint64_t)blk * UFS_BLOCK, n * UFS_BLOCK);
+-			error = ufs_write_blocks(base + 1 + blk, n);
+-			pos += (uint64_t)(blk + n) * UFS_BLOCK - off;
+-		}
+-		if (!error) {
+-			struct sweet_log_header h = {
+-				.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
+-				.version = 1, .size = SWEET_LOG_SIZE, .total = total, .seq = ++seq,
+-			};
+-			bzero(bounce, UFS_BLOCK);
+-			memcpy(bounce, &h, sizeof(h));
+-			error = ufs_write_blocks(base, 1);
+-		}
+-		if (!error) {
+-			error = ufs_sync_cache();
++		uint64_t ns = 0;
++		char tick[80];
++		int tn;
++
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++		tn = snprintf(tick, sizeof(tick), "SWEET TICK %llu ms flush %llu\n",
++		    (unsigned long long)(ns / NSEC_PER_MSEC), (unsigned long long)(sweet_log_seq + 1));
++		if (tn > 0 && tn < (int)sizeof(tick)) {
++			sweet_log_append(tick, tn);
+ 		}
++		lck_mtx_lock(&sweet_ufs_lock);
++		int error = sweet_log_write(false);
+ 		lck_mtx_unlock(&sweet_ufs_lock);
+ 		if (error) {
+ 			printf("SWEET LOG: write failed (%d), stopping\n", error);
+ 			return;
+ 		}
+-		flushed = total;
+ 	}
+ }
+ 
++/* Force the console log to eMMC now (normal context) with an optional timestamped tag. */
++void
++sweet_log_sync(const char *tag)
++{
++	if (!su.writable || su.nblocks < 2 * SWEET_LOG_BLOCKS) {
++		return;
++	}
++	if (tag != NULL) {
++		uint64_t ns = 0;
++		char line[128];
++		int n;
++
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++		n = snprintf(line, sizeof(line), "SWEET SYNC %llu ms %s\n",
++		    (unsigned long long)(ns / NSEC_PER_MSEC), tag);
++		if (n > 0 && n < (int)sizeof(line)) {
++			sweet_log_append(line, n);
++		}
++	}
++	lck_mtx_lock(&sweet_ufs_lock);
++	(void)sweet_log_write(false);
++	lck_mtx_unlock(&sweet_ufs_lock);
++}
++
++/* Panic path: other CPUs are halted and locks may be held; write without the mutex. */
++void
++sweet_log_panic_flush(void)
++{
++	if (!su.writable || su.nblocks < 2 * SWEET_LOG_BLOCKS) {
++		return;
++	}
++	(void)sweet_log_write(true);
++}
++
+ static void
+ sweet_log_start(void)
+ {
+-	uint32_t on = 1;
++	uint32_t on = 1, ms = 0;
+ 	thread_t thread;
+ 
+ 	PE_parse_boot_argn("sweetlog", &on, sizeof(on));
+@@ -1381,6 +1458,14 @@ sweet_log_start(void)
+ 	if (sweet_log_secs == 0 || sweet_log_secs > 60) {
+ 		sweet_log_secs = SWEET_LOG_SECS;
+ 	}
++	sweet_log_ticks = hz * (int)sweet_log_secs;
++	if (PE_parse_boot_argn("ufslogms", &ms, sizeof(ms)) && ms >= 20 && ms <= 60000) {
++		int t = (int)(((uint64_t)hz * ms) / 1000);
++		sweet_log_ticks = t < 1 ? 1 : t;
++	}
++	if (sweet_log_ticks < 1) {
++		sweet_log_ticks = 1;
++	}
+ 	if (kernel_thread_start(sweet_log_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index ed3c622..cf42c3a 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -47,6 +47,7 @@
+ #include "SweetSurface.h"
+ 
+ extern "C" void redwood_tl(const char * format, ...) __printflike(1, 2);
++extern "C" void sweet_log_sync(const char * tag);
+ bool topaz_surface_drawn(SweetSurface * surface, uint64_t milliseconds);
+ 
+ extern "C" {
+@@ -224,6 +225,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
+ 		IOLog("RedwoodGPU: gpuWait timeout fence %u (done %u, waited %llu ms of %llu ms)\n", fence,
+ 		    redwood_gpu_done(fence) ? 1 : 0,
+ 		    (mach_absolute_time() - began) / 1000000ull, milliseconds);
++		sweet_log_sync("gpuWait-timeout");
+ 		redwood_gpu_report("wait timeout");
+ 	}
+ 	return false;
+@@ -1265,6 +1267,7 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 	bool trace = call < 128;
+ 	if (trace) {
+ 		IOLog("RedwoodGPU: ioctl #%u sel=%#x size=%zu\n", call, selector, size);
++		sweet_log_sync("ioctl-enter");
+ 	}
+ 
+ 	switch (selector) {
+@@ -1305,6 +1308,7 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 		if (trace) {
+ 			IOLog("RedwoodGPU:   cpu_prep handle %u op %#x patience %llu\n", r.cpuPrep.handle, r.cpuPrep.op, patience);
+ 		}
++		sweet_log_sync("cpu_prep");
+ 		if (!gpuWait(redwood_gpu_last(), patience)) {
+ 			ret = kIOReturnBusy;
+ 			if (patience == 0 && !(r.cpuPrep.op & MSM_PREP_NOSYNC)) {
+@@ -1318,7 +1322,9 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 		if (trace || r.submit.nr_cmds == 0 || r.submit.nr_cmds > 32 || r.submit.nr_bos == 0 || r.submit.nr_bos > 64) {
+ 			IOLog("RedwoodGPU:   gem_submit flags %#x bos %u cmds %u\n", r.submit.flags, r.submit.nr_bos, r.submit.nr_cmds);
+ 		}
++		sweet_log_sync("gem_submit");
+ 		ret = submit(&r.submit);
++		sweet_log_sync("gem_submit-done");
+ 		if (trace || ret != kIOReturnSuccess) {
+ 			IOLog("RedwoodGPU:   gem_submit -> fence %u ret %#x\n", r.submit.fence, (unsigned) ret);
+ 		}
+@@ -1330,6 +1336,7 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 		if (trace) {
+ 			IOLog("RedwoodGPU:   wait_fence %u patience %llu\n", r.waitFence.fence, patience);
+ 		}
++		sweet_log_sync("wait_fence");
+ 		if (!gpuWait(r.waitFence.fence, patience)) {
+ 			ret = kIOReturnTimeout;
+ 			if (patience == 0) {
+@@ -1371,7 +1378,9 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 		if (trace) {
+ 			IOLog("RedwoodGPU:   surface %u\n", r.surface.surface);
+ 		}
++		sweet_log_sync("surface");
+ 		ret = surfaceBuffer(&r.surface);
++		sweet_log_sync("surface-done");
+ 		if (trace || ret != kIOReturnSuccess) {
+ 			IOLog("RedwoodGPU:   surface -> handle %u %ux%u %u bytes ret %#x\n", r.surface.handle,
+ 			    r.surface.width, r.surface.height, r.surface.size, (unsigned) ret);
+@@ -1387,6 +1396,7 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 	}
+ 	if (trace) {
+ 		IOLog("RedwoodGPU: ioctl #%u sel=%#x -> ret %#x\n", call, selector, (unsigned) ret);
++		sweet_log_sync("ioctl-done");
+ 	}
+ 	if (ret == kIOReturnSuccess && args->structureOutput != NULL) {
+ 		if (args->structureOutputSize > size) {
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+index a38ed6b..4b4ef09 100644
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -30,6 +30,7 @@ vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+ void sweet_dcache_clean(vm_offset_t addr, unsigned length);
+ void sweet_dcache_flush(vm_offset_t addr, unsigned length);   /* osfmk/arm/caches.c: real dc civac */
++void sweet_log_sync(const char * tag);
+ int topaz_fw_read(const char *path, void **data, size_t *size);
+ void topaz_fw_free(void *data, size_t size);
+ int topaz_root_mounted(void);
+@@ -1249,6 +1250,7 @@ redwood_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t co
+ 		IOLog("TopazGPU: submit #%u pre: count %u need %u rptr %u wptr %u free %u first %#llx words %u RBBM_STATUS %08x\n",
+ 		    traced, count, need, gpu_rd(0x806), wptr % RB_DWORDS, ring_free(), count ? addresses[0] : 0,
+ 		    count ? words[0] : 0, gpu_rd(0x210));
++		sweet_log_sync("submit-pre");
+ 	}
+ 	for (int spin = 0; ring_free() < need && spin < 20000; spin++) {
+ 		IODelay(100);
+@@ -1279,6 +1281,7 @@ redwood_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t co
+ 	if (trace) {
+ 		IOLog("TopazGPU: submit #%u kicked: fence %u rptr %u wptr %u RBBM_STATUS %08x CP_HW_FAULT %08x\n",
+ 		    traced, fence, gpu_rd(0x806), wptr % RB_DWORDS, gpu_rd(0x210), gpu_rd(0x821));
++		sweet_log_sync("submit-post");
+ 	}
+ 	IOLockUnlock(hw_lock);
+ 	return fence;
+@@ -1291,6 +1294,7 @@ redwood_gpu_report(const char *why)
+ 	IOLog("TopazGPU: %s: fence %u done %u rptr %u wptr %u RBBM_STATUS %08x CP_HW_FAULT %08x IB1 %llx rem %u\n", why,
+ 	    seqno, mem.va ? *(volatile uint32_t *)mem.va : 0, gpu_rd(0x806), wptr % RB_DWORDS, gpu_rd(0x210),
+ 	    gpu_rd(0x821), ib1, gpu_rd(0x92A));
++	sweet_log_sync("gpu-report");
+ 	smmu_fault(why);
+ }
+ 
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 437adb1..af638a6 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1212,6 +1212,10 @@ panic_debugger_log(const char *string, ...)
+  * This routine handles kicking off local coredumps, paniclogs, calling into the Debugger/KDP (if it's configured),
+  * and calling out to any other functions we have for collecting diagnostic info.
+  */
++#if defined(SWEET)
++extern void sweet_log_panic_flush(void);
++#endif
++
+ static void
+ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned int subcode, void *state)
+ {
+@@ -1288,6 +1292,11 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
+ 		}
+ 		paniclog_append_noflush("\n");
+ 	}
++#if defined(SWEET)
++	if (debugger_current_op == DBOP_PANIC) {
++		sweet_log_panic_flush();
++	}
++#endif
+ #if defined(__x86_64__)
+ 	else if (((debugger_current_op == DBOP_DEBUGGER) && debugger_is_panic)) {
+ 		paniclog_append_noflush("Debugger called: <%s>\n", debugger_message ? debugger_message : "");
+@@ -1460,6 +1469,9 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
+ 	}
+ 
+ 	paniclog_append_noflush("\nPlease go to https://panic.apple.com to report this panic\n");
++#if defined(SWEET)
++	sweet_log_panic_flush();
++#endif
+ 	panic_spin_forever();
+ }
+ 
