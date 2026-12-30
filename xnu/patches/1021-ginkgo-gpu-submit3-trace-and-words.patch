@@ -1,0 +1,185 @@
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 90c0fe6..35492b0 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -560,10 +560,25 @@ RedwoodGPUUserClient::freeBuffer(struct gpu_buffer * b)
+ void
+ RedwoodGPUUserClient::reap(void)
+ {
++	static uint32_t traced;
++	bool trace = fLeftCount != 0 && traced++ < 8;
++
++	if (trace) {
++		IOLog("RedwoodGPU: reap enter: %u left\n", fLeftCount);
++		sweet_log_sync("reap-enter-left");
++	}
+ 	for (uint32_t i = 0; i < fLeftCount;) {
+ 		struct gpu_left * left = &fLeft[i];
+ 
++		if (trace) {
++			IOLog("RedwoodGPU: reap item %u fence %u addr %#llx size %llu surf %u\n", i, left->fence,
++			    left->address, left->size, left->surface != NULL ? 1 : 0);
++			sweet_log_sync("reap-item");
++		}
+ 		if (redwood_gpu_ready() && !redwood_gpu_done(left->fence)) {
++			if (trace) {
++				sweet_log_sync("reap-item-busy");
++			}
+ 			i++;
+ 			continue;
+ 		}
+@@ -583,6 +598,12 @@ RedwoodGPUUserClient::reap(void)
+ 			left->surface->release();
+ 		}
+ 		*left = fLeft[--fLeftCount];
++		if (trace) {
++			sweet_log_sync("reap-item-done");
++		}
++	}
++	if (trace) {
++		sweet_log_sync("reap-leave");
+ 	}
+ }
+ 
+@@ -1035,6 +1056,7 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
+ 	uint64_t began, nanos, again;
+ 	IOReturn ret = kIOReturnBadArgument;
++	bool detail = fSubmits < 8;
+ 
+ 	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
+ 		IOLog("RedwoodGPU: a submission of %u command buffers in %u buffers: not taken\n", request->nr_cmds, request->nr_bos);
+@@ -1052,6 +1074,26 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		goto out;
+ 	}
+ 	IOLockLock(gGPULock);
++	if (detail) {
++		IOLog("RedwoodGPU: submit detail #%u: flags %#x bos %u cmds %u\n", fSubmits + 1, request->flags,
++		    request->nr_bos, request->nr_cmds);
++		for (uint32_t i = 0; i < request->nr_bos; i++) {
++			struct gpu_buffer * b = buffer(bos[i].handle);
++
++			if (b != NULL) {
++				IOLog("RedwoodGPU:   bo[%u] h=%u f=%#x pres=%#llx addr=%#llx size=%llu seen=%u surf=%u fence=%u\n",
++				    i, bos[i].handle, bos[i].flags, bos[i].presumed, b->address, b->size, b->seen ? 1 : 0,
++				    b->surface != NULL ? 1 : 0, b->fence);
++			} else {
++				IOLog("RedwoodGPU:   bo[%u] h=%u f=%#x pres=%#llx MISSING\n", i, bos[i].handle, bos[i].flags,
++				    bos[i].presumed);
++			}
++		}
++		for (uint32_t i = 0; i < request->nr_cmds; i++) {
++			IOLog("RedwoodGPU:   cmd[%u] type=%u idx=%u off=%u size=%u relocs=%u\n", i, cmds[i].type,
++			    cmds[i].submit_idx, cmds[i].submit_offset, cmds[i].size, cmds[i].nr_relocs);
++		}
++	}
+ 	/*
+ 	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
+ 	 * (somebody has written it, or has read it, as the display's driver does, and the GPU is to
+@@ -1107,7 +1149,38 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		addresses[count] = b->address + cmds[i].submit_offset;
+ 		words[count++] = cmds[i].size / 4;
+ 	}
++	if (detail) {
++		for (uint32_t i = 0; i < count; i++) {
++			IOLog("RedwoodGPU:   ib[%u] at %#llx words %u\n", i, addresses[i], words[i]);
++		}
++		for (uint32_t i = 0; i < request->nr_cmds; i++) {
++			struct gpu_buffer * b = cmds[i].submit_idx < request->nr_bos ?
++			    buffer(bos[cmds[i].submit_idx].handle) : NULL;
++			uint32_t limit, w;
++
++			if (cmds[i].type != MSM_SUBMIT_CMD_BUF || b == NULL) {
++				continue;
++			}
++			limit = cmds[i].size / 4;
++			if (limit > 256) {
++				limit = 256;
++			}
++			IOLog("RedwoodGPU:   words cmd %u (%u of %u):\n", i, limit, cmds[i].size / 4);
++			for (w = 0; w < limit; w += 8) {
++				const uint32_t * q = (const uint32_t *)(b->kernel + cmds[i].submit_offset + 4 * w);
++
++				IOLog("RedwoodGPU:    %04x: %08x %08x %08x %08x %08x %08x %08x %08x\n", w,
++				    w + 0 < limit ? q[0] : 0, w + 1 < limit ? q[1] : 0, w + 2 < limit ? q[2] : 0,
++				    w + 3 < limit ? q[3] : 0, w + 4 < limit ? q[4] : 0, w + 5 < limit ? q[5] : 0,
++				    w + 6 < limit ? q[6] : 0, w + 7 < limit ? q[7] : 0);
++			}
++		}
++		sweet_log_sync("cmds-built");
++	}
+ 	request->fence = redwood_gpu_submit(addresses, words, count);
++	if (detail) {
++		sweet_log_sync("rgs-returned");
++	}
+ 	if (gpu_log && request->fence != 0) {
+ 		/* "tl: Q FENCE at US: N buffers, B of 4 MB or more, W words of commands": what was given (tl: q: what it took) */
+ 		uint32_t big = 0, all_words = 0;
+@@ -1143,7 +1216,16 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 			}
+ 		}
+ 	}
++	if (detail) {
++		sweet_log_sync("fence-marked");
++		sweet_log_sync("reap-enter");
++	}
+ 	reap();
++	if (detail) {
++		IOLog("RedwoodGPU:   after reap: left %u fence %u done %u\n", fLeftCount, request->fence,
++		    request->fence != 0 && redwood_gpu_done(request->fence) ? 1 : 0);
++		sweet_log_sync("reap-done");
++	}
+ 	if (request->fence == 0 && !gGPUReported) {
+ 		gGPUReported = true;
+ 		redwood_gpu_report("the ring is full");
+@@ -1184,7 +1266,13 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		    fBufferBytes >> 20);
+ 		bzero(&gGPUStat, sizeof(gGPUStat));
+ 	}
++	if (detail) {
++		sweet_log_sync("stats-done");
++	}
+ 	IOLockUnlock(gGPULock);
++	if (detail) {
++		sweet_log_sync("gpu-unlocked");
++	}
+ 	ret = request->fence != 0 ? kIOReturnSuccess : kIOReturnTimeout;
+ out:
+ 	if (bos != NULL) {
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+index 9fec115..40c1916 100644
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -1329,8 +1329,19 @@ redwood_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t co
+ 		IOLog("TopazGPU: submit #%u kicked: fence %u rptr %u wptr %u RBBM_STATUS %08x CP_HW_FAULT %08x\n",
+ 		    traced, fence, gpu_rd(0x806), wptr % RB_DWORDS, gpu_rd(0x210), gpu_rd(0x821));
+ 		sweet_log_sync("submit-post");
++		sweet_log_sync("submit-post2");
+ 	}
+ 	IOLockUnlock(hw_lock);
++	if (trace) {
++		uint32_t done;
++
++		__asm__ volatile ("dsb sy" ::: "memory");
++		done = mem.va ? *(volatile uint32_t *)mem.va : 0;
++		IOLog("TopazGPU: submit #%u after unlock: fence %u done %u rptr %u wptr %u RBBM_STATUS %08x CP_HW_FAULT %08x SMMU FSR %08x FAR %08x%08x\n",
++		    traced, fence, done, gpu_rd(0x806), wptr % RB_DWORDS, gpu_rd(0x210), gpu_rd(0x821),
++		    rd(smmu, SMMU_CB0 + 0x58), rd(smmu, SMMU_CB0 + 0x64), rd(smmu, SMMU_CB0 + 0x60));
++		sweet_log_sync("hw-unlocked");
++	}
+ 	return fence;
+ }
+ 
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index af638a6..37d840f 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1293,7 +1293,7 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
+ 		paniclog_append_noflush("\n");
+ 	}
+ #if defined(SWEET)
+-	if (debugger_current_op == DBOP_PANIC) {
++	if (debugger_current_op == DBOP_PANIC || debugger_current_op == DBOP_DEBUGGER) {
+ 		sweet_log_panic_flush();
+ 	}
+ #endif
