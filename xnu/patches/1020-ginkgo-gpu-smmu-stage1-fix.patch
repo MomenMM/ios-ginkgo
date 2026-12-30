@@ -1,0 +1,110 @@
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+index ed9de67..9fec115 100644
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -748,7 +748,8 @@ out:
+ #define PTE_AP_RO       (1ull << 7)
+ #define PTE_SH_OUTER    (2ull << 8)
+ #define PTE_AF          (1ull << 10)
+-#define PTE_PAGE        (PTE_VALID | PTE_TABLE | PTE_AP_UNPRIV | PTE_SH_OUTER | PTE_AF)    /* AttrIndx 0 */
++#define PTE_NG          (1ull << 11)
++#define PTE_PAGE        (PTE_VALID | PTE_TABLE | PTE_AP_UNPRIV | PTE_SH_OUTER | PTE_AF | PTE_NG)    /* AttrIndx 0, not global */
+ 
+ struct table { uint64_t *va; uint64_t pa; };
+ static struct table l1, l2[4];
+@@ -808,8 +809,8 @@ static void
+ tlb_flush(void)
+ {
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+-	wr(smmu, SMMU_CB0 + 0x618, 0);                  /* CB_TLBIALL */
+-	wr(smmu, SMMU_CB0 + 0x7F0, 0);                  /* CB_TLBSYNC */
++	wr(smmu, SMMU_CB0 + 0x610, 0);                  /* CB_TLBIASID: ASID 0 (all our mappings) */
++	wr(smmu, SMMU_CB0 + 0x7F0, 1);                  /* CB_TLBSYNC */
+ 	poll(smmu, SMMU_CB0 + 0x7F4, 1, 0, 1000);
+ }
+ 
+@@ -829,35 +830,74 @@ mmu_map(uint64_t va, uint64_t pa, bool ro)
+ static void
+ smmu_fault(const char *tag)
+ {
++	uint64_t far = (uint64_t)rd(smmu, SMMU_CB0 + 0x64) << 32 | rd(smmu, SMMU_CB0 + 0x60);
++	uint32_t i1 = (uint32_t)(far >> 30), i2 = (uint32_t)((far >> 21) & 511), i3 = (uint32_t)(far >> 21);
++	uint64_t e1 = 0, e2 = 0, e3 = 0;
++
+ 	IOLog("TopazGPU: [%s] SMMU gfsr %08x CB0 FSR %08x FAR %08x%08x FSYNR0 %08x\n", tag, rd(smmu, 0x48),
+ 	    rd(smmu, SMMU_CB0 + 0x58), rd(smmu, SMMU_CB0 + 0x64), rd(smmu, SMMU_CB0 + 0x60), rd(smmu, SMMU_CB0 + 0x68));
++	IOLog("TopazGPU: [%s] SMMU CBAR %08x SCTLR %08x TCR %08x TCR2 %08x TTBR0 %08x%08x SMR0 %08x S2CR0 %08x\n", tag,
++	    rd(smmu, 0x1000), rd(smmu, SMMU_CB0), rd(smmu, SMMU_CB0 + 0x30), rd(smmu, SMMU_CB0 + 0x10),
++	    rd(smmu, SMMU_CB0 + 0x24), rd(smmu, SMMU_CB0 + 0x20), rd(smmu, 0x800), rd(smmu, 0xC00));
++	if (l1.va != NULL && far >> 32 == 0 && i1 < 4) {
++		e1 = l1.va[i1];
++		if (l2[i1].va != NULL) {
++			e2 = l2[i1].va[i2];
++			if (l3[i3] != NULL) {
++				e3 = l3[i3]->va[(far >> 12) & 511];
++			}
++		}
++	}
++	IOLog("TopazGPU: [%s] SMMU VA %#llx L1[%u] %#llx L2[%u] %#llx L3[%u] %#llx\n", tag, far, i1, e1, i2, e2,
++	    (uint32_t)((far >> 12) & 511), e3);
+ }
+ 
+ static bool
+ smmu_setup(void)
+ {
+-	IOLog("TopazGPU: smmu: tables\n");
++	/*
++	 * Stage-1 programming follows HackiOS's working A610 setup
++	 * (bsd/dev/redwood_a610.c): stage-1 tables, stage-2 bypassed, CBAR
++	 * BPSHCFG=NSH, 39-bit VA with cached walks, 16-bit ASID, 36-bit PA,
++	 * HackiOS's MAIR/SCTLR, and the TLB synchronisation sequence.  The
++	 * identity test mode keeps the old pass-through programming.
++	 */
++	uint32_t cbar  = gpu_identity ? 0x0001f000 : 0x0001f300;
++	uint32_t tcr2  = gpu_identity ? 1 : 0x00038011;
++	uint32_t tcr   = gpu_identity ? (32 | (1u << 23)) : 0x00803519;
++	uint32_t mair0 = gpu_identity ? 0x44 : 0xf404ff44;
++	uint32_t sctlr = gpu_identity ? 0xE0 : 0x1027;
++
++	IOLog("TopazGPU: smmu: %s\n", gpu_identity ? "pass-through" : "stage-1 tables");
+ 	if (l1.va == NULL && !table_alloc(&l1)) {
+ 		return false;
+ 	}
+ 	wr(smmu, SMMU_CB0 + 0x000, 0);                  /* SCTLR off while programming */
+-	wr(smmu, SMMU_CB0 + 0x058, 0xFFFFFFFF);         /* FSR clear */
++	wr(smmu, SMMU_CB0 + 0x058, 0xC00001FE);         /* FSR: clear all fault kinds */
+ 	wr(smmu, 0x1000 + 0x800, 1);                    /* CBA2R0: AArch64 descriptors */
+-	wr(smmu, 0x1000, 0x0001f000);                   /* CBAR0: S1 translate, S2 bypass */
++	wr(smmu, 0x1000, cbar);                         /* CBAR0: S1 translate, S2 bypass */
++	wr(smmu, SMMU_CB0 + 0x010, tcr2);               /* TCR2: SEP=7, 16-bit ASID, PASize 36 bits */
++	wr(smmu, SMMU_CB0 + 0x030, tcr);                /* TCR: T0SZ 25 (39-bit), 4 KB, cached walks, EPD1 */
+ 	wr(smmu, SMMU_CB0 + 0x020, (uint32_t)l1.pa);
+ 	wr(smmu, SMMU_CB0 + 0x024, (uint32_t)(l1.pa >> 32));
+-	wr(smmu, SMMU_CB0 + 0x030, 32 | (1u << 23));    /* TCR: T0SZ 32, 4 KB, NC walks, EPD1 */
+-	wr(smmu, SMMU_CB0 + 0x010, 1);                  /* TCR2: PASize 36 bits */
+-	wr(smmu, SMMU_CB0 + 0x038, 0x44);               /* MAIR0: attr0 = Normal non-cacheable */
++	wr(smmu, SMMU_CB0 + 0x028, 0);                  /* TTBR1: disabled */
++	wr(smmu, SMMU_CB0 + 0x02C, 0);
++	wr(smmu, SMMU_CB0 + 0x038, mair0);              /* MAIR0 */
+ 	wr(smmu, SMMU_CB0 + 0x03C, 0);
+-	wr(smmu, SMMU_CB0 + 0x000, gpu_identity ? 0xE0 : 0x67);    /* SCTLR: M=0 pass-through, or CFIE CFRE AFE TRE M */
++	wr(smmu, SMMU_CB0 + 0x610, 0);                  /* TLBIASID 0 */
++	wr(smmu, SMMU_CB0 + 0x7F0, 1);                  /* TLBSYNC */
++	(void)poll(smmu, SMMU_CB0 + 0x7F4, 1, 0, 1000);
++	wr(smmu, SMMU_CB0 + 0x000, sctlr);              /* SCTLR: M=0 pass-through, or HackiOS on/no IRQ */
+ 	wr(smmu, 0xC00, 0);                             /* S2CR0 -> CB0 */
+ 	wr(smmu, 0x800, (1u << 31) | (1u << 16));       /* SMR0: SID 0 mask 1 */
+ 	smmu_on = true;
+ 	tlb_flush();
+-	IOLog("TopazGPU: SMMU TTBR0 %08x%08x SCTLR %08x TCR %08x TCR2 %08x IDR0 %08x IDR2 %08x sCR0 %08x%s\n",
+-	    rd(smmu, SMMU_CB0 + 0x24), rd(smmu, SMMU_CB0 + 0x20), rd(smmu, SMMU_CB0), rd(smmu, SMMU_CB0 + 0x30),
+-	    rd(smmu, SMMU_CB0 + 0x10), rd(smmu, 0x20), rd(smmu, 0x28), rd(smmu, 0x0), gpu_identity ? " (identity)" : "");
++	IOLog("TopazGPU: SMMU CBAR %08x CBA2R %08x SCTLR %08x TCR %08x TCR2 %08x TTBR0 %08x%08x TTBR1 %08x%08x MAIR0 %08x SMR0 %08x S2CR0 %08x IDR0 %08x IDR2 %08x sCR0 %08x%s\n",
++	    rd(smmu, 0x1000), rd(smmu, 0x1800), rd(smmu, SMMU_CB0), rd(smmu, SMMU_CB0 + 0x30),
++	    rd(smmu, SMMU_CB0 + 0x10), rd(smmu, SMMU_CB0 + 0x24), rd(smmu, SMMU_CB0 + 0x20),
++	    rd(smmu, SMMU_CB0 + 0x2C), rd(smmu, SMMU_CB0 + 0x28), rd(smmu, SMMU_CB0 + 0x38),
++	    rd(smmu, 0x800), rd(smmu, 0xC00), rd(smmu, 0x20), rd(smmu, 0x28), rd(smmu, 0x0),
++	    gpu_identity ? " (identity)" : "");
+ 	return true;
+ }
+ 
